@@ -1,0 +1,29 @@
+title: gfource_linux
+description: "Practical guides and tools for Gravity Linux on the M4 Mac Mini."
+# Account-neutral: url, baseurl, and repository are set at deployment time.
+# Do not hardcode account-specific values here — they are parameterized
+# for reviewed promotion to the official account.
+url: "https://mgbilby.github.io"
+baseurl: "/gfource_linux"
+repository: "mgbilby/gfource_linux"
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  syntax_highlighter: rouge
+
+plugins:
+  - jekyll-relative-links
+  - jekyll-sitemap
+
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
+
+exclude:
+  - _config.yml
+  - Gemfile
+  - Gemfile.lock
+  - vendor/

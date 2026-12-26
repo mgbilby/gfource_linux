@@ -1,0 +1,5 @@
+build/
+overlay/
+initfs/
+initramfs.cpio.gz
+dev/installer/

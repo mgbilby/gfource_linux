@@ -1,0 +1,1394 @@
+From 7f381ffdf9d04577a66435bc6dd74659770b8dd8 Mon Sep 17 00:00:00 2001
+From: redacted <redacted@localhost>
+Date: Fri, 25 Dec 2026 01:01:31 +0000
+Subject: [PATCH 3/3] Add LUKS2 image preparation and migration
+
+---
+ README.md                                    |  12 +
+ docs/apple-silicon-repartition-encryption.md |  56 +--
+ docs/luks-image-preparation.md               | 142 +++++++
+ src/luks.py                                  | 300 +++++++++++++
+ src/osinstall.py                             |   2 +
+ tests/test_luks.py                           | 343 +++++++++++++++
+ tools/gravity-luks.py                        | 423 +++++++++++++++++++
+ 7 files changed, 1251 insertions(+), 27 deletions(-)
+ create mode 100644 docs/luks-image-preparation.md
+ create mode 100644 src/luks.py
+ create mode 100644 tests/test_luks.py
+ create mode 100644 tools/gravity-luks.py
+
+diff --git a/README.md b/README.md
+index 1f02bda..8b0cac0 100644
+--- a/README.md
++++ b/README.md
+@@ -98,6 +98,18 @@ interactive installer, partition disks, personalize boot objects or change boot
+ policy. A passing test validates the packaging pipeline, not hardware support
+ or a completed installation. Output is retained for inspection.
+ 
++## LUKS2 encrypted images
++
++Linux hosts can prepare encrypted root images and migrate existing installations with `tools/gravity-luks.py`. The macOS installer validates the template's LUKS metadata and raw-writes the resulting image; it does not run `cryptsetup` or mount the encrypted root.
++
++See `docs/luks-image-preparation.md` for the Fedora 44-derived workflow, template format, passphrase requirements, migration procedure, and validation limits.
++
++Run the unit tests with:
++
++```sh
++PYTHONPATH=src:. python3 -m unittest discover -s tests
++```
++
+ ## License
+ 
+ This project is distributed under the MIT license. See [LICENSE](LICENSE).
+diff --git a/docs/apple-silicon-repartition-encryption.md b/docs/apple-silicon-repartition-encryption.md
+index a87a418..38dca61 100644
+--- a/docs/apple-silicon-repartition-encryption.md
++++ b/docs/apple-silicon-repartition-encryption.md
+@@ -127,14 +127,15 @@ sudo cryptsetup luksFormat --type luks2 /dev/nvme0n1pN
+ sudo cryptsetup open /dev/nvme0n1pN name
+ sudo mkfs.btrfs -L name /dev/mapper/name
+ sudo mkdir /data && sudo mount /dev/mapper/name /data
+-echo "name UUID=$(sudo blkid -s UUID -o value /dev/nvme0n1pN) none luks,discard" | sudo tee -a /etc/crypttab
++echo "name UUID=$(sudo blkid -s UUID -o value /dev/nvme0n1pN) none discard" | sudo tee -a /etc/crypttab
+ echo "/dev/mapper/name /data btrfs defaults,nofail 0 2" | sudo tee -a /etc/fstab
+ sudo dracut --force --regenerate-all
+ ```
+ 
+-`luks,discard` in crypttab makes fstrim/discard work through dm-crypt;
++`discard` in crypttab makes fstrim/discard work through dm-crypt;
+ without it `fstrim` fails with "the discard operation is not
+-supported". Enable on an already-open mapper without reboot:
++supported". Root entries also need `x-initrd.attach`, following
++Fedora 44. Enable on an already-open mapper without reboot:
+ 
+ ```bash
+ sudo cryptsetup refresh --allow-discards name
+@@ -173,7 +174,7 @@ sudo mount /dev/nvme0n1p4 /mnt/newroot/boot/efi
+ sudo chroot /mnt/newroot
+ LUKS_UUID=$(blkid -s UUID -o value /dev/nvme0n1pX)
+ sed -i "s|$(awk '$2==\"/\" {print $1}' /etc/fstab)|/dev/mapper/gravity|g" /etc/fstab
+-grep -q '^gravity ' /etc/crypttab || echo "gravity UUID=$LUKS_UUID none luks,discard" >> /etc/crypttab
++grep -q '^gravity ' /etc/crypttab || echo "gravity UUID=$LUKS_UUID none discard,x-initrd.attach" >> /etc/crypttab
+ KVER=$(basename /boot/vmlinuz-$(uname -r) | sed 's/vmlinuz-//')
+ dracut --force /boot/initramfs-$KVER-luks.img $KVER
+ ```
+@@ -187,7 +188,7 @@ cp "$SRC" /boot/loader/entries/gravity-luks.conf
+ sed -i "s|^title \(.*\)|title \1 (LUKS)|" /boot/loader/entries/gravity-luks.conf
+ sed -i "s|^initrd .*|initrd /initramfs-$KVER-luks.img|" /boot/loader/entries/gravity-luks.conf
+ sed -i "s|root=UUID=[^ ]*|root=/dev/mapper/gravity|" /boot/loader/entries/gravity-luks.conf
+-sed -i "s|\(options .*\)|\1 rd.luks.uuid=$LUKS_UUID|" /boot/loader/entries/gravity-luks.conf
++sed -i "s|\(options .*\)|\1 rd.luks.uuid=luks-$LUKS_UUID|" /boot/loader/entries/gravity-luks.conf
+ ```
+ 
+ Boot-selection notes validated on fc44 images: BLS entries sort by their
+@@ -213,7 +214,7 @@ sudo chmod 600 /etc/luks-second.key
+ sudo cryptsetup luksAddKey /dev/nvme0n1p6 /etc/luks-second.key
+ sudo cryptsetup open --key-file /etc/luks-second.key /dev/nvme0n1p6 second
+ sudo btrfs device add /dev/mapper/second /
+-echo "second UUID=$(sudo blkid -s UUID -o value /dev/nvme0n1p6) /etc/luks-second.key luks" | sudo tee -a /etc/crypttab
++echo "second UUID=$(sudo blkid -s UUID -o value /dev/nvme0n1p6) /etc/luks-second.key discard" | sudo tee -a /etc/crypttab
+ sudo dracut --force --regenerate-all
+ ```
+ 
+@@ -277,24 +278,25 @@ backup restores with `sgdisk --load=<file>`; content backups
+ ## Installer integration notes (fc44)
+ 
+ The CLI installer runs on macOS and installs prebuilt partition images
+-raw onto `diskutil`-created partitions, so it cannot run cryptsetup at
+-install time. The two clean integrations are:
+-
+-- Build side: ship an OS template whose Root partition uses type
+-  `luks` and a prebuilt root image containing the LUKS container, the
+-  btrfs filesystem, and bootloader entries already carrying the
+-  image's `rd.luks.uuid`. The installer writes the image raw as it
+-  does today; no crypto tooling is needed on macOS.
+-- Installer side (this change): accept `"type": "luks"` in OS
+-  templates and create the root partition with the Linux LUKS type
+-  GUID so the partition table describes the encrypted container.
+-
+-For systems already installed without encryption, the post-install
+-migration procedure above covers converting to LUKS from the running
+-Linux system.
+-
+-`luks,discard` should remain the recommendation for generated
+-crypttab lines (silent fstrim failures are a common first-day
+-surprise otherwise); document that a keyfile under `/etc` protects a
+-migrated data volume only when the root filesystem is itself
+-encrypted.
++raw onto `diskutil`-created partitions, so it cannot run cryptsetup
++itself. `tools/gravity-luks.py` performs encryption on Linux before
++image installation or during post-install migration; see
++`docs/luks-image-preparation.md` for the complete workflow.
++
++- Build side: use `gravity-luks.py create-image` to produce a root image
++  containing the LUKS2 container, btrfs filesystem, crypttab, dracut
++  initramfs, and BLS entries carrying `rd.luks.uuid=luks-<UUID>`.
++  Ship an OS template whose Root partition uses type `luks` and carries
++  the matching mapper and UUID metadata. The installer validates the
++  template and writes the image raw; no crypto tooling is needed on
++  macOS.
++- Installer side: accept `"type": "luks"` in OS templates, create the
++  root partition with the Linux LUKS type GUID, and reject operations
++  that would require macOS to mount the encrypted partition.
++- Migration side: use `gravity-luks.py migrate` to copy an installed
++  system into a separate LUKS2 target, generate new boot entries, and
++  preserve the original root and entries until encrypted boot is proven.
++
++Generated root crypttab lines use `discard,x-initrd.attach`, matching
++Fedora 44; data entries use `discard`. A keyfile under `/etc` protects a
++migrated data volume only when the root filesystem is itself encrypted.
+diff --git a/docs/luks-image-preparation.md b/docs/luks-image-preparation.md
+new file mode 100644
+index 0000000..ba7a758
+--- /dev/null
++++ b/docs/luks-image-preparation.md
+@@ -0,0 +1,142 @@
++# LUKS2 image preparation and migration
++
++## Architecture
++
++Gravity's macOS installer can raw-write an encrypted image, but macOS cannot create or activate Linux dm-crypt devices. Encryption therefore runs on Linux before the macOS installation stage or during a post-install migration.
++
++```text
++Linux image preparation
++  cryptsetup luksFormat/open
++  copy root filesystem into /dev/mapper/gravity
++  write /etc/crypttab and /etc/fstab
++  generate dracut initramfs and BLS entries
++              |
++              v
++macOS installer
++  validate template metadata
++  create the Linux LUKS GPT partition
++  raw-write the encrypted image
++              |
++              v
++Apple Silicon boot
++  APFS stub -> ESP -> plaintext /boot -> initramfs
++  -> cryptsetup -> /dev/mapper/gravity -> Btrfs root
++```
++
++The LUKS root is a bare GPT partition, not a volume inside an APFS container. The small Gravity APFS boot stub, ESP, and `/boot` remain plaintext and separate.
++
++## Fedora 44 behavior followed
++
++The implementation follows these Fedora 44 sources:
++
++- Anaconda 44.35 creates storage before mounting the payload, writes storage configuration afterward, collects boot arguments, and recreates initramfs last.
++- Blivet 3.13.0 defaults to LUKS2, `aes-xts-plain64`, and a 512-bit key for XTS. It emits `rd.luks.uuid=luks-<UUID>` and writes crypttab entries from the storage device model.
++- Anaconda adds `x-initrd.attach` for a LUKS ancestor of the root filesystem and enables discard handling for new encrypted devices.
++- dracut-ng 102 consumes `rd.luks.uuid`, includes `/etc/crypttab` in the initramfs, and activates the mapped root before mounting it.
++
++The tool uses `discard,x-initrd.attach` for the root crypttab entry. It writes configuration before running `depmod` and `dracut`, matching Anaconda's ordering.
++
++## Requirements
++
++Run `tools/gravity-luks.py` as root on a Linux host with:
++
++- `cryptsetup`;
++- `losetup`, `mount`, `umount`, `dd`, `chroot`, `findmnt`, `lsblk`, `blockdev`, and `wipefs` from util-linux;
++- `rsync`, `btrfs`, and `mkfs.btrfs` for migration;
++- a Fedora 44 target userland containing `dracut`, kernel modules, and the boot files being modified.
++
++The tool refuses to run on macOS. The macOS installer only consumes the resulting image and manifest.
++
++## Passphrase handling
++
++Omit `--key-file` to enter and confirm a passphrase interactively, or provide a file readable only by its owner:
++
++```bash
++sudo install -m 0600 /dev/null /root/gravity-luks.key
++sudo nano /root/gravity-luks.key
++```
++
++Passphrases are sent to `cryptsetup` over standard input, not in command arguments or logs. The tool does not print them. Manifest files contain UUIDs and hashes, not passphrases.
++
++Record the passphrase off-machine. LUKS has no escrow or recovery mechanism. Do not publish an image with a shared default passphrase; build per-install images or require passphrase rotation before the machine is used.
++
++## Build an encrypted root image
++
++```bash
++sudo python3 tools/gravity-luks.py create-image \
++  --source rootfs.img \
++  --boot-image boot.img \
++  --output rootfs-luks.img \
++  --mapper gravity \
++  --key-file /root/gravity-luks.key \
++  --manifest rootfs-luks.json
++```
++
++`--boot-image` is optional when the root image already contains `/boot`. When supplied, that boot image is modified in place so its BLS entries and initramfs match the encrypted root. The source root image is not modified. Output images and manifests must not already exist.
++
++The tool:
++
++1. Allocates an output image large enough for the source plus LUKS metadata, aligned to 4 MiB.
++2. Associates the output with a loop device and creates LUKS2 using `aes-xts-plain64`, a 512-bit key, and Argon2id.
++3. Opens the mapping and copies the source filesystem image into it.
++4. Mounts the encrypted root and optional boot image.
++5. Writes `/etc/crypttab` and updates root/subvolume entries in `/etc/fstab`.
++6. Runs `depmod` and `dracut -N --persistent-policy by-uuid` for each kernel.
++7. Updates BLS entries with `root=/dev/mapper/gravity`, `rd.luks.uuid=luks-<UUID>`, and the new initramfs name.
++8. Unmounts, closes, detaches, and writes a SHA-256 manifest without the passphrase.
++
++Separate data filesystems and swap are rejected rather than silently left unencrypted. Root and `/home` Btrfs subvolumes are supported.
++
++## Installer template
++
++Transfer the manifest's mapper, UUID, and options into the OS template together with the encrypted image and its checksum:
++
++```json
++{
++  "name": "Root",
++  "type": "luks",
++  "size": "76GB",
++  "expand": true,
++  "image": "rootfs-luks.img",
++  "luks": {
++    "mapper": "gravity",
++    "uuid": "12345678-1234-5678-1234-567812345678",
++    "crypttab_options": ["discard", "x-initrd.attach"]
++  }
++}
++```
++
++`OSInstaller` validates this metadata before creating partitions. LUKS partitions require a prebuilt image and reject `format`, `source`, `copy_firmware`, and `copy_installer_data`, because those operations require mounting the partition on macOS.
++
++macOS cannot read the LUKS header to independently compare its UUID with the template. Generate and distribute the image, manifest, template, and image checksum as one trusted release unit.
++
++## Migrate an installed system
++
++Identify the target with `lsblk` and `wipefs --noheadings --output TYPE <device>`. Replace the example device only after confirming it is the intended empty Linux partition:
++
++```bash
++sudo python3 tools/gravity-luks.py migrate \
++  --target-device /dev/nvme0n1pX \
++  --mapper gravity \
++  --key-file /root/gravity-luks.key
++```
++
++The target must be a block device, unmounted, different from the current root, large enough, and free of existing filesystem signatures. The command refuses APFS, existing filesystems, partition tables, and ambiguous targets.
++
++Migration creates and formats the LUKS target, copies the running root with `rsync`, preserves supported root/home Btrfs subvolumes, writes configuration, and generates new initramfs files and `*-luks.conf` BLS entries. It does not overwrite the original BLS entries, select a new default, delete the old root, or reclaim space.
++
++Boot the new entry explicitly and verify it several times before any cleanup:
++
++```bash
++cat /proc/cmdline
++findmnt /
++sudo cryptsetup status gravity
++sudo btrfs filesystem show /
++sudo fstrim /
++```
++
++Keep the original root and boot entries until the encrypted path is proven. Reclaiming the old root is a separate, manual operation.
++
++## Validation status
++
++Unit tests mock all block-device, mount, and chroot operations. They cover template validation, passphrase handling, configuration rewriting, command ordering, image sizing, migration target refusal, and cleanup retries. A successful test run is not a substitute for building an image and proving both boot paths on the M4.
+diff --git a/src/luks.py b/src/luks.py
+new file mode 100644
+index 0000000..637853d
+--- /dev/null
++++ b/src/luks.py
+@@ -0,0 +1,300 @@
++# SPDX-License-Identifier: MIT
++import logging
++import os
++import re
++import shlex
++import subprocess
++import uuid
++
++LUKS_PARTITION_GUID = "CA7D7CCB-63ED-4C53-861C-1742536059CC"
++LUKS_METADATA_SIZE = 16 * 1024 * 1024
++IMAGE_ALIGNMENT = 4 * 1024 * 1024
++DEFAULT_MAPPER = "gravity"
++DEFAULT_CRYPTTAB_OPTIONS = ("discard", "x-initrd.attach")
++MAPPER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,126}")
++
++
++class LuksError(Exception):
++    pass
++
++
++def validate_mapper_name(name):
++    if not isinstance(name, str) or not MAPPER_RE.fullmatch(name) or name in (".", ".."):
++        raise LuksError(f"Invalid LUKS mapper name: {name!r}")
++    return name
++
++
++def validate_luks_uuid(value):
++    try:
++        return str(uuid.UUID(value))
++    except (ValueError, AttributeError, TypeError) as error:
++        raise LuksError(f"Invalid LUKS UUID: {value!r}") from error
++
++
++def mapper_path(name):
++    return f"/dev/mapper/{validate_mapper_name(name)}"
++
++
++def validate_luks_partition(part):
++    if part.get("type", "").lower() != "luks":
++        return
++    if not part.get("image"):
++        raise LuksError("LUKS partitions require a prebuilt encrypted image")
++    for key in ("format", "source", "copy_firmware", "copy_installer_data"):
++        if part.get(key):
++            raise LuksError(f"LUKS partitions cannot use {key}; macOS cannot mount them")
++    metadata = part.get("luks")
++    if not isinstance(metadata, dict):
++        raise LuksError("LUKS partitions require luks metadata")
++    validate_mapper_name(metadata.get("mapper"))
++    validate_luks_uuid(metadata.get("uuid"))
++    options = metadata.get("crypttab_options", DEFAULT_CRYPTTAB_OPTIONS)
++    if isinstance(options, str):
++        options = tuple(options.split(","))
++    validate_crypttab_options(options)
++
++
++def validate_template(template):
++    for part in template.get("partitions", []):
++        validate_luks_partition(part)
++
++
++def validate_crypttab_options(options):
++    if not options:
++        raise LuksError("crypttab options cannot be empty")
++    for option in options:
++        if not option or re.search(r"[\s,]", option):
++            raise LuksError(f"Invalid crypttab option: {option!r}")
++    return tuple(options)
++
++
++def crypttab_line(mapper, luks_uuid, key_file="none", options=DEFAULT_CRYPTTAB_OPTIONS):
++    validate_mapper_name(mapper)
++    luks_uuid = validate_luks_uuid(luks_uuid)
++    options = validate_crypttab_options(options)
++    if not key_file or re.search(r"\s", key_file):
++        raise LuksError(f"Invalid crypttab key file: {key_file!r}")
++    return f"{mapper} UUID={luks_uuid} {key_file} {','.join(options)}\n"
++
++
++def _join_lines(lines, trailing_newline):
++    result = "\n".join(lines)
++    if trailing_newline:
++        result += "\n"
++    return result
++
++
++def update_crypttab(content, mapper, luks_uuid, key_file="none", options=DEFAULT_CRYPTTAB_OPTIONS):
++    validate_mapper_name(mapper)
++    entry = crypttab_line(mapper, luks_uuid, key_file, options).rstrip("\n")
++    lines = content.splitlines()
++    found = 0
++    for index, line in enumerate(lines):
++        fields = line.split()
++        if fields and not fields[0].startswith("#") and fields[0] == mapper:
++            found += 1
++            lines[index] = entry
++    if found > 1:
++        raise LuksError(f"Multiple crypttab entries found for {mapper}")
++    if not found:
++        lines.append(entry)
++    return _join_lines(lines, True)
++
++
++def update_fstab(content, mapper, mountpoints=("/",), subvolumes=None):
++    destination = mapper_path(mapper)
++    subvolumes = subvolumes or {}
++    lines = content.splitlines()
++    found = {mountpoint: 0 for mountpoint in mountpoints}
++    for index, line in enumerate(lines):
++        fields = line.split()
++        if len(fields) < 2 or fields[0].startswith("#") or fields[1] not in found:
++            continue
++        mountpoint = fields[1]
++        found[mountpoint] += 1
++        fields[0] = destination
++        if mountpoint in subvolumes and subvolumes[mountpoint]:
++            while len(fields) < 4:
++                fields.append("defaults")
++            options = [option for option in fields[3].split(",") if option and not option.startswith("subvol=")]
++            options.append(f"subvol={subvolumes[mountpoint]}")
++            fields[3] = ",".join(options)
++        lines[index] = " ".join(fields)
++    missing = [mountpoint for mountpoint, count in found.items() if count != 1]
++    if missing:
++        raise LuksError(f"Expected exactly one fstab entry for each of {missing}")
++    return _join_lines(lines, True)
++
++
++def update_bls_entry(content, mapper, luks_uuid, initrd=None, version_suffix=None):
++    destination = mapper_path(mapper)
++    luks_uuid = validate_luks_uuid(luks_uuid)
++    lines = content.splitlines()
++    option_indexes = [index for index, line in enumerate(lines) if line.startswith("options ")]
++    if len(option_indexes) != 1:
++        raise LuksError("Expected exactly one BLS options line")
++    option_index = option_indexes[0]
++    arguments = shlex.split(lines[option_index][len("options "):])
++    updated = []
++    root_found = False
++    for argument in arguments:
++        if argument.startswith("root="):
++            if not root_found:
++                updated.append(f"root={destination}")
++                root_found = True
++        elif not argument.startswith("rd.luks.uuid="):
++            updated.append(argument)
++    if not root_found:
++        updated.append(f"root={destination}")
++    updated.append(f"rd.luks.uuid=luks-{luks_uuid}")
++    lines[option_index] = "options " + shlex.join(updated)
++    if initrd:
++        initrd_indexes = [index for index, line in enumerate(lines) if line.startswith("initrd ")]
++        candidates = [index for index in initrd_indexes if "initramfs" in lines[index]]
++        if not candidates and initrd_indexes:
++            candidates = initrd_indexes[:1]
++        if not candidates:
++            raise LuksError("Expected a BLS initrd line")
++        index = candidates[0]
++        prefix = "/boot/" if lines[index].split()[1].startswith("/boot/") else "/"
++        lines[index] = f"initrd {prefix}{initrd}"
++    if version_suffix:
++        for index, line in enumerate(lines):
++            if line.startswith("version ") and not line.endswith(version_suffix):
++                lines[index] = line + version_suffix
++                break
++    return _join_lines(lines, True)
++
++
++def encrypted_image_size(source_size):
++    if source_size <= 0 or source_size % (4 * 1024) != 0:
++        raise LuksError("Source image size must be a positive multiple of 4 KiB")
++    return ((source_size + LUKS_METADATA_SIZE + IMAGE_ALIGNMENT - 1) // IMAGE_ALIGNMENT) * IMAGE_ALIGNMENT
++
++
++def initramfs_name(kernel_version):
++    if not re.fullmatch(r"[A-Za-z0-9_.+-]+", kernel_version):
++        raise LuksError(f"Invalid kernel version: {kernel_version!r}")
++    return f"initramfs-{kernel_version}-luks.img"
++
++
++class Runner:
++    def run(self, arguments, input_bytes=None, capture=False, env=None):
++        logging.info("Running %s", arguments)
++        kwargs = {"check": True, "env": env}
++        if input_bytes is not None:
++            kwargs["input"] = input_bytes
++        if capture:
++            kwargs.update({"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True})
++        return subprocess.run(arguments, **kwargs)
++
++    def create_luks(self, device, mapper, passphrase):
++        validate_mapper_name(mapper)
++        if not isinstance(passphrase, bytes) or len(passphrase) < 8:
++            raise LuksError("LUKS passphrase must contain at least 8 bytes")
++        self.run([
++            "cryptsetup", "luksFormat", "--type", "luks2",
++            "--cipher", "aes-xts-plain64", "--key-size", "512",
++            "--pbkdf", "argon2id", "--batch-mode", "--key-file", "-", device,
++        ], input_bytes=passphrase)
++        self.open_luks(device, mapper, passphrase)
++        self.run(["cryptsetup", "refresh", "--allow-discards", mapper])
++        result = self.run(["cryptsetup", "luksUUID", device], capture=True)
++        return validate_luks_uuid(result.stdout.strip())
++
++    def open_luks(self, device, mapper, passphrase):
++        validate_mapper_name(mapper)
++        if not isinstance(passphrase, bytes) or len(passphrase) < 8:
++            raise LuksError("LUKS passphrase must contain at least 8 bytes")
++        self.run([
++            "cryptsetup", "open", "--type", "luks2", "--key-file", "-", device, mapper,
++        ], input_bytes=passphrase)
++
++    def close_luks(self, mapper):
++        self.run(["cryptsetup", "close", validate_mapper_name(mapper)])
++
++    def format_filesystem(self, mapper, filesystem="btrfs", label=DEFAULT_MAPPER):
++        destination = mapper_path(mapper)
++        if filesystem == "btrfs":
++            arguments = ["mkfs.btrfs", "-L", label, destination]
++        elif filesystem == "ext4":
++            arguments = ["mkfs.ext4", "-L", label, destination]
++        else:
++            raise LuksError(f"Unsupported filesystem: {filesystem}")
++        self.run(arguments)
++
++    def copy_image(self, source, mapper):
++        self.run([
++            "dd", f"if={source}", f"of={mapper_path(mapper)}",
++            "bs=4M", "conv=fsync", "status=none",
++        ])
++
++    def generate_initramfs(self, sysroot, kernel_version, initrd):
++        initramfs_name(kernel_version)
++        environment = os.environ.copy()
++        environment["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
++        self.run(["chroot", sysroot, "depmod", "-a", kernel_version], env=environment)
++        self.run([
++            "chroot", sysroot, "dracut", "-N", "--persistent-policy", "by-uuid",
++            "--force", f"/boot/{initrd}", kernel_version,
++        ], env=environment)
++
++
++class LinuxSession:
++    def __init__(self, runner=None):
++        self.runner = runner or Runner()
++        self.mounts = []
++        self.loops = []
++        self.mappers = []
++
++    def mount(self, source, target, options=None, recursive=False):
++        arguments = ["mount"]
++        if recursive:
++            arguments.append("--rbind")
++        elif options:
++            arguments.extend(["-o", ",".join(options)])
++        arguments.extend([source, target])
++        self.runner.run(arguments)
++        self.mounts.append((target, recursive))
++
++    def loop(self, path):
++        result = self.runner.run(["losetup", "--find", "--show", path], capture=True)
++        device = result.stdout.strip()
++        if not device.startswith("/dev/loop"):
++            raise LuksError(f"Unexpected loop device: {device!r}")
++        self.loops.append(device)
++        return device
++
++    def create_luks(self, device, mapper, passphrase):
++        self.mappers.append(mapper)
++        return self.runner.create_luks(device, mapper, passphrase)
++
++    def cleanup(self):
++        errors = []
++        remaining_mounts = []
++        for target, recursive in reversed(self.mounts):
++            arguments = ["umount", "-R", target] if recursive else ["umount", target]
++            try:
++                self.runner.run(arguments)
++            except Exception as error:
++                errors.append(str(error))
++                remaining_mounts.append((target, recursive))
++        self.mounts = list(reversed(remaining_mounts))
++        remaining_mappers = []
++        for mapper in reversed(self.mappers):
++            try:
++                self.runner.close_luks(mapper)
++            except Exception as error:
++                errors.append(str(error))
++                remaining_mappers.append(mapper)
++        self.mappers = list(reversed(remaining_mappers))
++        remaining_loops = []
++        for device in reversed(self.loops):
++            try:
++                self.runner.run(["losetup", "-d", device])
++            except Exception as error:
++                errors.append(str(error))
++                remaining_loops.append(device)
++        self.loops = list(reversed(remaining_loops))
++        if errors:
++            raise LuksError("Cleanup failed: " + "; ".join(errors))
+diff --git a/src/osinstall.py b/src/osinstall.py
+index 7ae0542..740c9ad 100644
+--- a/src/osinstall.py
++++ b/src/osinstall.py
+@@ -2,6 +2,7 @@
+ import os, shutil, sys, stat, subprocess, urlcache, zipfile, logging
+ 
+ import m1n1
++import luks
+ from util import *
+ import unicodedata
+ 
+@@ -9,6 +10,7 @@ class OSInstaller(PackageInstaller):
+     PART_ALIGNMENT = 1024 * 1024
+     def __init__(self, dutil, data, template):
+         super().__init__()
++        luks.validate_template(template)
+         self.dutil = dutil
+         self.data = data
+         self.template = template
+diff --git a/tests/test_luks.py b/tests/test_luks.py
+new file mode 100644
+index 0000000..de4fb4c
+--- /dev/null
++++ b/tests/test_luks.py
+@@ -0,0 +1,343 @@
++import contextlib
++import importlib.util
++import io
++import json
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from types import SimpleNamespace
++from unittest import mock
++
++import luks
++from osinstall import OSInstaller
++
++UUID = "12345678-1234-5678-1234-567812345678"
++SPEC = importlib.util.spec_from_file_location(
++    "gravity_luks_cli", Path(__file__).resolve().parents[1] / "tools/gravity-luks.py"
++)
++CLI = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(CLI)
++
++
++class RecordingRunner(luks.Runner):
++    def __init__(self, outputs=()):
++        self.calls = []
++        self.outputs = list(outputs)
++
++    def run(self, arguments, input_bytes=None, capture=False, env=None):
++        self.calls.append({
++            "arguments": arguments,
++            "input": input_bytes,
++            "capture": capture,
++            "env": env,
++        })
++        output = self.outputs.pop(0) if capture and self.outputs else ""
++        return SimpleNamespace(stdout=output)
++
++
++class LuksTemplateTests(unittest.TestCase):
++    def valid_part(self):
++        return {
++            "type": "luks",
++            "size": "1GB",
++            "image": "root-luks.img",
++            "luks": {"mapper": "gravity", "uuid": UUID},
++        }
++
++    def test_valid_luks_template(self):
++        template = {"partitions": [self.valid_part()]}
++        luks.validate_template(template)
++        installer = OSInstaller(None, {}, {"default_os_name": "Gravity", **template})
++        self.assertEqual(installer.name, "Gravity")
++
++    def test_luks_template_fail_closed(self):
++        invalid = []
++        missing_image = self.valid_part()
++        del missing_image["image"]
++        invalid.append(missing_image)
++        mounted = self.valid_part()
++        mounted["source"] = "root"
++        invalid.append(mounted)
++        formatted = self.valid_part()
++        formatted["format"] = "fat"
++        invalid.append(formatted)
++        missing_metadata = self.valid_part()
++        del missing_metadata["luks"]
++        invalid.append(missing_metadata)
++        bad_mapper = self.valid_part()
++        bad_mapper["luks"]["mapper"] = "../gravity"
++        invalid.append(bad_mapper)
++        bad_uuid = self.valid_part()
++        bad_uuid["luks"]["uuid"] = "not-a-uuid"
++        invalid.append(bad_uuid)
++        for part in invalid:
++            with self.subTest(part=part), self.assertRaises(luks.LuksError):
++                luks.validate_luks_partition(part)
++
++    def test_non_luks_template_is_unchanged(self):
++        template = {"partitions": [{"type": "Linux", "source": "root"}]}
++        luks.validate_template(template)
++
++
++class ConfigurationTests(unittest.TestCase):
++    def test_crypttab_add_and_replace(self):
++        added = luks.update_crypttab("", "gravity", UUID)
++        self.assertEqual(added, f"gravity UUID={UUID} none discard,x-initrd.attach\n")
++        replaced = luks.update_crypttab(added + "data UUID=other none luks\n", "gravity", UUID)
++        self.assertEqual(replaced.count("gravity UUID="), 1)
++        self.assertIn("data UUID=other none luks\n", replaced)
++
++    def test_crypttab_rejects_duplicate_mapper(self):
++        entry = f"gravity UUID={UUID} none discard\n"
++        with self.assertRaises(luks.LuksError):
++            luks.update_crypttab(entry + entry, "gravity", UUID)
++
++    def test_fstab_updates_only_requested_mounts(self):
++        content = (
++            "UUID=old / btrfs subvol=root,ro 0 0\n"
++            "UUID=old /home btrfs subvol=home 0 0\n"
++            "UUID=efi /boot/efi vfat defaults 0 0\n"
++        )
++        updated = luks.update_fstab(
++            content, "gravity", ("/", "/home"), {"/": "root", "/home": "home"}
++        )
++        self.assertIn(f"/dev/mapper/gravity / btrfs ro,subvol=root 0 0\n", updated)
++        self.assertIn(f"/dev/mapper/gravity /home btrfs subvol=home 0 0\n", updated)
++        self.assertIn("UUID=efi /boot/efi vfat defaults 0 0\n", updated)
++
++    def test_fstab_requires_unique_root(self):
++        with self.assertRaises(luks.LuksError):
++            luks.update_fstab("", "gravity")
++        with self.assertRaises(luks.LuksError):
++            luks.update_fstab("UUID=a / ext4 defaults 0 0\nUUID=b / ext4 defaults 0 0\n", "gravity")
++
++    def test_bls_entry_update(self):
++        content = (
++            "title Gravity\n"
++            "version 6.12.0\n"
++            "linux /vmlinuz-6.12.0\n"
++            "initrd /early-cpio.img\n"
++            "initrd /initramfs-6.12.0.img\n"
++            "options root=UUID=old ro rootflags=subvol=root rd.luks.uuid=old\n"
++        )
++        updated = luks.update_bls_entry(
++            content, "gravity", UUID, "initramfs-6.12.0-luks.img", "-luks"
++        )
++        self.assertIn("version 6.12.0-luks\n", updated)
++        self.assertIn("initrd /early-cpio.img\n", updated)
++        self.assertIn("initrd /initramfs-6.12.0-luks.img\n", updated)
++        self.assertIn(f"root=/dev/mapper/gravity", updated)
++        self.assertIn(f"rd.luks.uuid=luks-{UUID}", updated)
++        self.assertIn("rootflags=subvol=root", updated)
++        self.assertNotIn("rd.luks.uuid=old", updated)
++
++    def test_image_size_includes_header_and_alignment(self):
++        source_size = 128 * 1024 * 1024
++        output_size = luks.encrypted_image_size(source_size)
++        self.assertEqual(output_size % luks.IMAGE_ALIGNMENT, 0)
++        self.assertGreaterEqual(output_size, source_size + luks.LUKS_METADATA_SIZE)
++        with self.assertRaises(luks.LuksError):
++            luks.encrypted_image_size(123)
++
++
++class RunnerTests(unittest.TestCase):
++    def test_create_luks_commands_and_secret_handling(self):
++        runner = RecordingRunner([UUID + "\n"])
++        secret = b"test-passphrase"
++        result = runner.create_luks("/dev/loop0", "gravity", secret)
++        self.assertEqual(result, UUID)
++        self.assertEqual(len(runner.calls), 4)
++        format_call = runner.calls[0]
++        self.assertEqual(format_call["arguments"][1], "luksFormat")
++        self.assertIn("luks2", format_call["arguments"])
++        self.assertIn("aes-xts-plain64", format_call["arguments"])
++        self.assertIn("512", format_call["arguments"])
++        self.assertIn("argon2id", format_call["arguments"])
++        self.assertEqual(format_call["input"], secret)
++        self.assertEqual(runner.calls[1]["input"], secret)
++        for call in runner.calls:
++            self.assertNotIn(secret.decode(), " ".join(call["arguments"]))
++
++    def test_short_passphrase_is_rejected_before_commands(self):
++        runner = RecordingRunner()
++        with self.assertRaises(luks.LuksError):
++            runner.create_luks("/dev/loop0", "gravity", b"short")
++        self.assertEqual(runner.calls, [])
++
++    def test_initramfs_is_generated_after_depmod(self):
++        runner = RecordingRunner()
++        runner.generate_initramfs("/mnt/root", "6.12.0", "initramfs-6.12.0-luks.img")
++        self.assertEqual(runner.calls[0]["arguments"][:3], ["chroot", "/mnt/root", "depmod"])
++        dracut = runner.calls[1]["arguments"]
++        self.assertIn("dracut", dracut)
++        self.assertIn("-N", dracut)
++        self.assertIn("/boot/initramfs-6.12.0-luks.img", dracut)
++        self.assertEqual(dracut[-1], "6.12.0")
++
++    def test_cleanup_retains_failed_mount_for_retry(self):
++        runner = mock.Mock()
++        runner.run.side_effect = [OSError("busy"), None, None, None]
++        session = luks.LinuxSession(runner)
++        session.mounts = [("/mnt", False)]
++        session.mappers = ["gravity"]
++        session.loops = ["/dev/loop0"]
++        with self.assertRaises(luks.LuksError):
++            session.cleanup()
++        self.assertEqual(session.mounts, [("/mnt", False)])
++        self.assertEqual(session.mappers, [])
++        self.assertEqual(session.loops, [])
++        session.cleanup()
++        self.assertEqual(session.mounts, [])
++
++    def test_partial_create_is_tracked_for_cleanup(self):
++        runner = mock.Mock()
++        runner.create_luks.side_effect = OSError("open failed")
++        session = luks.LinuxSession(runner)
++        with self.assertRaises(OSError):
++            session.create_luks("/dev/loop0", "gravity", b"test-passphrase")
++        self.assertEqual(session.mappers, ["gravity"])
++
++
++class CliTests(unittest.TestCase):
++    def test_passphrase_file_permissions(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path = Path(directory) / "key"
++            path.write_bytes(b"test-passphrase")
++            path.chmod(0o644)
++            with self.assertRaises(luks.LuksError):
++                CLI.read_passphrase(str(path))
++            path.chmod(0o600)
++            self.assertEqual(CLI.read_passphrase(str(path)), b"test-passphrase")
++
++    def test_migrate_parser(self):
++        parser = CLI.build_parser()
++        arguments = parser.parse_args(["migrate", "--target-device", "/dev/nvme0n1p6"])
++        self.assertIs(arguments.function, CLI.migrate)
++        self.assertEqual(arguments.mapper, "gravity")
++
++    def test_configure_root_preserves_original_bls_entry(self):
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            (root / "etc").mkdir()
++            entries = root / "boot/loader/entries"
++            entries.mkdir(parents=True)
++            (root / "etc/fstab").write_text(
++                "UUID=old / btrfs subvol=root 0 0\n"
++                "UUID=old /home btrfs subvol=home 0 0\n"
++            )
++            original = (
++                "title Gravity\n"
++                "version 6.12.0\n"
++                "linux /vmlinuz-6.12.0\n"
++                "initrd /initramfs-6.12.0.img\n"
++                "options root=UUID=old ro rootflags=subvol=root\n"
++            )
++            entry = entries / "gravity.conf"
++            entry.write_text(original)
++            session = SimpleNamespace()
++            session.runner = mock.Mock()
++            initrds, outputs = CLI.configure_root(
++                session, root, "gravity", UUID, ["6.12.0"], new_entries=True
++            )
++            self.assertEqual(entry.read_text(), original)
++            encrypted = entries / "gravity-luks.conf"
++            self.assertTrue(encrypted.exists())
++            content = encrypted.read_text()
++            self.assertIn("version 6.12.0-luks", content)
++            self.assertIn("root=/dev/mapper/gravity", content)
++            self.assertIn(f"rd.luks.uuid=luks-{UUID}", content)
++            self.assertIn("initrd /initramfs-6.12.0-luks.img", content)
++            self.assertEqual(outputs, ["boot/loader/entries/gravity-luks.conf"])
++            self.assertEqual(initrds, {"6.12.0": "initramfs-6.12.0-luks.img"})
++            self.assertEqual((root / "etc/crypttab").stat().st_mode & 0o777, 0o600)
++            fstab = (root / "etc/fstab").read_text()
++            self.assertIn("/dev/mapper/gravity / btrfs subvol=root", fstab)
++            self.assertIn("/dev/mapper/gravity /home btrfs subvol=home", fstab)
++
++    def test_create_image_writes_manifest_without_passphrase(self):
++        with tempfile.TemporaryDirectory() as directory:
++            source = Path(directory) / "root.img"
++            output = Path(directory) / "root-luks.img"
++            source.write_bytes(b"\0" * 4096)
++            session = SimpleNamespace(
++                mounts=[], mappers=[], loops=[],
++                loop=mock.Mock(return_value="/dev/loop0"),
++                create_luks=mock.Mock(return_value=UUID),
++                mount=mock.Mock(),
++                cleanup=mock.Mock(),
++            )
++            session.runner = SimpleNamespace(copy_image=mock.Mock())
++            arguments = SimpleNamespace(
++                source=str(source), output=str(output), boot_image=None,
++                manifest=None, mapper="gravity", key_file=None, kernel=None,
++            )
++            with mock.patch.object(CLI, "require_linux"), \
++                    mock.patch.object(CLI, "read_passphrase", return_value=b"test-passphrase"), \
++                    mock.patch.object(CLI.luks, "LinuxSession", return_value=session), \
++                    mock.patch.object(CLI, "discover_kernels", return_value=["6.12.0"]), \
++                    mock.patch.object(CLI, "configure_root", return_value=(
++                        {"6.12.0": "initramfs-6.12.0-luks.img"},
++                        ["boot/loader/entries/gravity.conf"],
++                    )), \
++                    contextlib.redirect_stdout(io.StringIO()):
++                CLI.create_image(arguments)
++            self.assertTrue(output.exists())
++            self.assertEqual(output.stat().st_size % luks.IMAGE_ALIGNMENT, 0)
++            self.assertGreaterEqual(output.stat().st_size, 4096 + luks.LUKS_METADATA_SIZE)
++            manifest_path = Path(str(output) + ".json")
++            manifest = json.loads(manifest_path.read_text())
++            self.assertEqual(manifest["uuid"], UUID)
++            self.assertEqual(manifest["mapper"], "gravity")
++            self.assertNotIn("test-passphrase", manifest_path.read_text())
++            self.assertNotIn("passphrase", manifest)
++            self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o600)
++            session.cleanup.assert_called_once_with()
++            session.runner.copy_image.assert_called_once_with(str(source), "gravity")
++
++    def test_subvolume_path_traversal_is_rejected(self):
++        content = "UUID=old / btrfs subvol=../../etc 0 0\n"
++        with self.assertRaisesRegex(luks.LuksError, "Invalid Btrfs subvolume name"):
++            CLI.fstab_subvolumes(content)
++
++    def test_separate_data_mounts_are_rejected(self):
++        for content in (
++            "UUID=old / btrfs subvol=root 0 0\nUUID=data /var ext4 defaults 0 0\n",
++            "UUID=old / btrfs subvol=root 0 0\nUUID=swap none swap sw 0 0\n",
++        ):
++            with self.subTest(content=content), self.assertRaises(luks.LuksError):
++                CLI.validate_fstab_data_mounts(content, {"/": "root"})
++
++    def test_boot_and_pseudo_mounts_are_allowed(self):
++        content = (
++            "UUID=old / btrfs subvol=root 0 0\n"
++            "UUID=boot /boot ext4 defaults 0 0\n"
++            "UUID=efi /boot/efi vfat defaults 0 0\n"
++            "proc /proc proc defaults 0 0\n"
++        )
++        CLI.validate_fstab_data_mounts(content, {"/": "root"})
++
++    def test_migration_rejects_existing_signatures(self):
++        session = SimpleNamespace()
++        session.runner = mock.Mock()
++
++        def run(arguments, **kwargs):
++            if arguments[0] == "findmnt":
++                output = "/dev/nvme0n1p5[/root]\n"
++            elif arguments[0] == "lsblk":
++                output = ""
++            elif arguments[0] == "wipefs":
++                output = "ext4\n"
++            else:
++                output = ""
++            return SimpleNamespace(stdout=output)
++
++        session.runner.run.side_effect = run
++        with mock.patch.object(Path, "stat", return_value=SimpleNamespace(st_mode=0)), \
++                mock.patch.object(CLI.stat, "S_ISBLK", return_value=True):
++            with self.assertRaisesRegex(luks.LuksError, "existing filesystem signatures"):
++                CLI.validate_migration_target(session, "/dev/nvme0n1p6", "/")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/gravity-luks.py b/tools/gravity-luks.py
+new file mode 100644
+index 0000000..aba9f1f
+--- /dev/null
++++ b/tools/gravity-luks.py
+@@ -0,0 +1,423 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++import argparse
++import getpass
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import stat
++import subprocess
++import sys
++import tempfile
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
++
++import luks
++
++
++def atomic_write(path, content, mode=0o644):
++    path = Path(path)
++    descriptor, temporary = tempfile.mkstemp(prefix=".gravity-luks-", dir=path.parent)
++    try:
++        with os.fdopen(descriptor, "w") as stream:
++            stream.write(content)
++            stream.flush()
++            os.fsync(stream.fileno())
++        os.chmod(temporary, mode)
++        os.replace(temporary, path)
++    except Exception:
++        try:
++            os.unlink(temporary)
++        except FileNotFoundError:
++            pass
++        raise
++
++
++def read_passphrase(key_file=None):
++    if key_file:
++        path = Path(key_file)
++        mode = path.stat().st_mode & 0o777
++        if mode & 0o077:
++            raise luks.LuksError("Passphrase file must not be accessible by group or others")
++        passphrase = path.read_bytes()
++    else:
++        first = getpass.getpass("New LUKS passphrase: ")
++        second = getpass.getpass("Confirm LUKS passphrase: ")
++        if first != second:
++            raise luks.LuksError("LUKS passphrases do not match")
++        passphrase = first.encode()
++    if len(passphrase) < 8:
++        raise luks.LuksError("LUKS passphrase must contain at least 8 bytes")
++    return passphrase
++
++
++def require_linux():
++    if not sys.platform.startswith("linux"):
++        raise luks.LuksError("gravity-luks must run on Linux; macOS can only raw-write the resulting image")
++    if os.geteuid() != 0:
++        raise luks.LuksError("gravity-luks must run as root")
++    for command in ("cryptsetup", "losetup", "mount", "umount", "dd", "chroot"):
++        if not shutil.which(command):
++            raise luks.LuksError(f"Required command is missing: {command}")
++
++
++def sha256(path):
++    digest = hashlib.sha256()
++    with Path(path).open("rb") as stream:
++        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def discover_kernels(root):
++    root = Path(root)
++    kernels = sorted(path.name[len("vmlinuz-"):] for path in (root / "boot").glob("vmlinuz-*"))
++    if not kernels and (root / "lib/modules").is_dir():
++        kernels = sorted(path.name for path in (root / "lib/modules").iterdir() if path.is_dir())
++    if not kernels:
++        raise luks.LuksError("No kernel versions found; pass --kernel explicitly")
++    for kernel in kernels:
++        luks.initramfs_name(kernel)
++    return kernels
++
++
++def fstab_subvolumes(content):
++    result = {}
++    for line in content.splitlines():
++        fields = line.split()
++        if len(fields) < 4 or fields[0].startswith("#"):
++            continue
++        for option in fields[3].split(","):
++            if option.startswith("subvol="):
++                name = option.split("=", 1)[1].lstrip("/")
++                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,126}", name) or name in (".", ".."):
++                    raise luks.LuksError(f"Invalid Btrfs subvolume name: {name!r}")
++                result[fields[1]] = name
++    return result
++
++
++def validate_fstab_data_mounts(content, subvolumes):
++    pseudo_filesystems = {
++        "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
++        "securityfs", "debugfs", "tracefs", "configfs", "fusectl", "hugetlbfs",
++        "mqueue", "systemd-1", "efivarfs", "efivars", "binfmt_misc", "autofs",
++        "rpc_pipefs", "nfsd", "bpf",
++    }
++    allowed_mounts = {"/", "/boot", "/boot/efi", "/efi"}
++    for line in content.splitlines():
++        fields = line.split()
++        if len(fields) < 3 or fields[0].startswith("#"):
++            continue
++        mountpoint, filesystem = fields[1], fields[2]
++        if mountpoint in allowed_mounts or mountpoint in subvolumes:
++            continue
++        if filesystem in pseudo_filesystems:
++            continue
++        raise luks.LuksError(f"Separate data filesystem requires explicit migration: {mountpoint} ({filesystem})")
++
++
++def entry_kernel(content, kernels):
++    values = []
++    for line in content.splitlines():
++        if line.startswith("version "):
++            values.append(line.split(None, 1)[1])
++        elif line.startswith("linux "):
++            name = Path(line.split()[1]).name
++            if name.startswith("vmlinuz-"):
++                values.append(name[len("vmlinuz-"):])
++    matches = [kernel for kernel in kernels if kernel in values]
++    if len(matches) == 1:
++        return matches[0]
++    if len(kernels) == 1:
++        return kernels[0]
++    raise luks.LuksError(f"Cannot match BLS entry to one of {kernels}")
++
++
++def configure_root(session, root, mapper, luks_uuid, kernels, new_entries=False):
++    root = Path(root)
++    entries = sorted((root / "boot/loader/entries").glob("*.conf"))
++    if not entries:
++        raise luks.LuksError("No BLS entries found under /boot/loader/entries")
++    if new_entries:
++        entries = [entry for entry in entries if not entry.stem.endswith("-luks")]
++        outputs = [entry.with_name(entry.stem + "-luks.conf") for entry in entries]
++        if not entries or any(path.exists() for path in outputs):
++            raise luks.LuksError("Encrypted BLS entries must not already exist")
++    else:
++        outputs = entries
++    crypttab_path = root / "etc/crypttab"
++    fstab_path = root / "etc/fstab"
++    crypttab = crypttab_path.read_text() if crypttab_path.exists() else ""
++    fstab = fstab_path.read_text()
++    subvolumes = fstab_subvolumes(fstab)
++    validate_fstab_data_mounts(fstab, subvolumes)
++    mountpoints = tuple(dict.fromkeys(["/", *subvolumes.keys()]))
++    atomic_write(crypttab_path, luks.update_crypttab(crypttab, mapper, luks_uuid), 0o600)
++    atomic_write(fstab_path, luks.update_fstab(fstab, mapper, mountpoints, subvolumes), 0o644)
++    initrds = {}
++    for kernel in kernels:
++        initrd = luks.initramfs_name(kernel)
++        session.runner.generate_initramfs(str(root), kernel, initrd)
++        initrds[kernel] = initrd
++    for entry, output in zip(entries, outputs):
++        content = entry.read_text()
++        kernel = entry_kernel(content, kernels)
++        updated = luks.update_bls_entry(
++            content, mapper, luks_uuid, initrds[kernel],
++            version_suffix="-luks" if new_entries else None,
++        )
++        atomic_write(output, updated, 0o644)
++    return initrds, [str(path.relative_to(root)) for path in outputs]
++
++
++def create_image(arguments):
++    require_linux()
++    source = Path(arguments.source).resolve()
++    output = Path(arguments.output).resolve()
++    boot_image = Path(arguments.boot_image).resolve() if arguments.boot_image else None
++    manifest_path = Path(arguments.manifest).resolve() if arguments.manifest else Path(str(output) + ".json")
++    if not source.is_file():
++        raise luks.LuksError(f"Source image does not exist: {source}")
++    if output.exists() or manifest_path.exists():
++        raise luks.LuksError("Output image and manifest must not already exist")
++    if output == source or output == boot_image:
++        raise luks.LuksError("Output image must differ from all input images")
++    if boot_image and not boot_image.is_file():
++        raise luks.LuksError(f"Boot image does not exist: {boot_image}")
++    passphrase = read_passphrase(arguments.key_file)
++    source_size = source.stat().st_size
++    output_size = luks.encrypted_image_size(source_size)
++    session = luks.LinuxSession()
++    work = Path(tempfile.mkdtemp(prefix="gravity-luks-"))
++    root = work / "root"
++    root.mkdir()
++    completed = False
++    try:
++        with output.open("xb") as stream:
++            stream.truncate(output_size)
++        device = session.loop(str(output))
++        luks_uuid = session.create_luks(device, arguments.mapper, passphrase)
++        session.runner.copy_image(str(source), arguments.mapper)
++        session.mount(luks.mapper_path(arguments.mapper), str(root))
++        if boot_image:
++            boot_device = session.loop(str(boot_image))
++            (root / "boot").mkdir(exist_ok=True)
++            session.mount(boot_device, str(root / "boot"))
++        for name in ("dev", "proc", "sys"):
++            target = root / name
++            target.mkdir(exist_ok=True)
++            session.mount(f"/{name}", str(target), recursive=True)
++        kernels = arguments.kernel or discover_kernels(root)
++        initrds, entries = configure_root(session, root, arguments.mapper, luks_uuid, kernels)
++        session.cleanup()
++        manifest = {
++            "mapper": arguments.mapper,
++            "uuid": luks_uuid,
++            "source": str(source),
++            "source_sha256": sha256(source),
++            "source_size": source_size,
++            "image": str(output),
++            "image_sha256": sha256(output),
++            "image_size": output_size,
++            "crypttab_options": list(luks.DEFAULT_CRYPTTAB_OPTIONS),
++            "kernels": kernels,
++            "initramfs": initrds,
++            "bls_entries": entries,
++        }
++        atomic_write(manifest_path, json.dumps(manifest, indent=2) + "\n", 0o600)
++        completed = True
++        print(f"Encrypted image: {output}")
++        print(f"LUKS UUID: {luks_uuid}")
++        print(f"Manifest: {manifest_path}")
++    finally:
++        if session.mounts or session.mappers or session.loops:
++            try:
++                session.cleanup()
++            except Exception as error:
++                if sys.exc_info()[0] is None:
++                    raise
++                print(f"Cleanup warning: {error}", file=sys.stderr)
++        shutil.rmtree(work, ignore_errors=True)
++        if not completed:
++            output.unlink(missing_ok=True)
++            manifest_path.unlink(missing_ok=True)
++
++
++def require_commands(*commands):
++    for command in commands:
++        if not shutil.which(command):
++            raise luks.LuksError(f"Required command is missing: {command}")
++
++
++def capture(session, arguments):
++    return session.runner.run(arguments, capture=True).stdout.strip()
++
++
++def fstab_mountpoints(content):
++    result = set()
++    for line in content.splitlines():
++        fields = line.split()
++        if len(fields) >= 2 and not fields[0].startswith("#"):
++            result.add(fields[1])
++    return result
++
++
++def mounted_source_device(session, source):
++    device = capture(session, ["findmnt", "-n", "-o", "SOURCE", "--target", str(source)])
++    return device.split("[", 1)[0]
++
++
++def validate_migration_target(session, target, source):
++    target = Path(target)
++    if not str(target).startswith("/dev/") or not stat.S_ISBLK(target.stat().st_mode):
++        raise luks.LuksError(f"Migration target is not a block device: {target}")
++    source_device = mounted_source_device(session, source)
++    if os.path.realpath(target) == os.path.realpath(source_device):
++        raise luks.LuksError("Migration target is the current root device")
++    if capture(session, ["lsblk", "-nr", "-o", "MOUNTPOINTS", str(target)]):
++        raise luks.LuksError(f"Migration target is mounted: {target}")
++    if capture(session, ["wipefs", "--noheadings", "--output", "TYPE", str(target)]):
++        raise luks.LuksError(f"Migration target contains existing filesystem signatures: {target}")
++    target_size = int(capture(session, ["blockdev", "--getsize64", str(target)]))
++    usage = os.statvfs(source)
++    used = (usage.f_blocks - usage.f_bfree) * usage.f_frsize
++    if used + luks.LUKS_METADATA_SIZE >= target_size:
++        raise luks.LuksError("Migration target is too small for the source data and LUKS metadata")
++
++
++def rsync_copy(session, source, target, excludes=()):
++    arguments = ["rsync", "-aHAXx", "--numeric-ids"]
++    for exclude in excludes:
++        arguments.append(f"--exclude={exclude}")
++    source_argument = str(source).rstrip("/") + "/"
++    target_argument = str(target).rstrip("/") + "/"
++    session.runner.run(arguments + [source_argument, target_argument])
++
++
++def migrate(arguments):
++    require_linux()
++    require_commands("rsync", "findmnt", "lsblk", "blockdev", "wipefs", "btrfs", "mkfs.btrfs")
++    source = Path(arguments.source).resolve()
++    target = Path(arguments.target_device).resolve()
++    boot = Path(arguments.boot_dir).resolve()
++    luks.validate_mapper_name(arguments.mapper)
++    if not os.path.ismount(source):
++        raise luks.LuksError(f"Migration source is not a mountpoint: {source}")
++    if not boot.is_dir():
++        raise luks.LuksError(f"Boot directory does not exist: {boot}")
++    fstab = (source / "etc/fstab").read_text()
++    subvolumes = fstab_subvolumes(fstab)
++    validate_fstab_data_mounts(fstab, subvolumes)
++    unsupported = set(subvolumes) - {"/", "/home"}
++    if unsupported:
++        raise luks.LuksError(f"Unsupported Btrfs subvolume mounts: {sorted(unsupported)}")
++    mountpoints = fstab_mountpoints(fstab)
++    if "/home" in mountpoints and "/home" not in subvolumes:
++        raise luks.LuksError("Separate non-Btrfs /home migration is not supported")
++    root_subvolume = subvolumes.get("/")
++    home_subvolume = subvolumes.get("/home")
++    if home_subvolume and not root_subvolume:
++        raise luks.LuksError("Separate /home subvolume requires a root subvolume")
++    session = luks.LinuxSession()
++    filesystem = capture(session, ["findmnt", "-n", "-o", "FSTYPE", "--target", str(source)])
++    if subvolumes and filesystem != "btrfs":
++        raise luks.LuksError("Subvolume migration requires a Btrfs source")
++    validate_migration_target(session, target, source)
++    passphrase = read_passphrase(arguments.key_file)
++    work = Path(tempfile.mkdtemp(prefix="gravity-luks-migrate-"))
++    top = work / "top"
++    root = work / "root"
++    home = work / "home"
++    for directory in (top, root, home):
++        directory.mkdir()
++    try:
++        luks_uuid = session.create_luks(str(target), arguments.mapper, passphrase)
++        session.runner.format_filesystem(arguments.mapper, "btrfs", arguments.mapper)
++        session.mount(luks.mapper_path(arguments.mapper), str(top))
++        if root_subvolume:
++            session.runner.run(["btrfs", "subvolume", "create", str(top / root_subvolume)])
++            session.mount(str(top / root_subvolume), str(root))
++        else:
++            root = top
++        if home_subvolume:
++            session.runner.run(["btrfs", "subvolume", "create", str(top / home_subvolume)])
++            session.mount(str(top / home_subvolume), str(home))
++        excludes = [
++            "/proc/*", "/sys/*", "/dev/*", "/run/*", "/mnt/*", "/media/*",
++            "/tmp/*", "/boot/*", "/efi/*",
++        ]
++        if home_subvolume:
++            excludes.append("/home/*")
++        rsync_copy(session, source, root, excludes)
++        for name in ("proc", "sys", "dev", "run", "mnt", "media", "tmp", "boot", "efi"):
++            (root / name).mkdir(exist_ok=True)
++        if home_subvolume:
++            (root / "home").mkdir(exist_ok=True)
++            rsync_copy(session, source / "home", home)
++        session.mount(str(boot), str(root / "boot"), recursive=True)
++        for name in ("dev", "proc", "sys"):
++            target_directory = root / name
++            target_directory.mkdir(exist_ok=True)
++            session.mount(f"/{name}", str(target_directory), recursive=True)
++        kernels = arguments.kernel or discover_kernels(root)
++        initrds, entries = configure_root(
++            session, root, arguments.mapper, luks_uuid, kernels, new_entries=True,
++        )
++        session.cleanup()
++        print(f"Encrypted root created on {target}")
++        print(f"LUKS UUID: {luks_uuid}")
++        print(f"Mapper: {luks.mapper_path(arguments.mapper)}")
++        print("New boot entries:")
++        for entry in entries:
++            print(f"  {entry}")
++        print("Original root and boot entries were preserved; verify the encrypted boot before reclaiming space.")
++    finally:
++        if session.mounts or session.mappers or session.loops:
++            try:
++                session.cleanup()
++            except Exception as error:
++                if sys.exc_info()[0] is None:
++                    raise
++                print(f"Cleanup warning: {error}", file=sys.stderr)
++        shutil.rmtree(work, ignore_errors=True)
++
++
++def build_parser():
++    parser = argparse.ArgumentParser(prog="gravity-luks")
++    subparsers = parser.add_subparsers(dest="command", required=True)
++    image = subparsers.add_parser("create-image")
++    image.add_argument("--source", required=True)
++    image.add_argument("--output", required=True)
++    image.add_argument("--boot-image")
++    image.add_argument("--mapper", default=luks.DEFAULT_MAPPER)
++    image.add_argument("--key-file")
++    image.add_argument("--kernel", action="append")
++    image.add_argument("--manifest")
++    image.set_defaults(function=create_image)
++    migration = subparsers.add_parser("migrate")
++    migration.add_argument("--source", default="/")
++    migration.add_argument("--target-device", required=True)
++    migration.add_argument("--boot-dir", default="/boot")
++    migration.add_argument("--mapper", default=luks.DEFAULT_MAPPER)
++    migration.add_argument("--key-file")
++    migration.add_argument("--kernel", action="append")
++    migration.set_defaults(function=migrate)
++    return parser
++
++
++def main(arguments=None):
++    parser = build_parser()
++    arguments = parser.parse_args(arguments)
++    try:
++        arguments.function(arguments)
++        return 0
++    except (luks.LuksError, OSError, subprocess.CalledProcessError) as error:
++        print(f"gravity-luks: {error}", file=sys.stderr)
++        return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.47.3
+

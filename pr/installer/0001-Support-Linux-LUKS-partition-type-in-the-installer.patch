@@ -1,0 +1,84 @@
+From 9d80fe58b297b8ba99c990db71f28d9b0a461085 Mon Sep 17 00:00:00 2001
+From: mgbilby <21131327+mgbilby@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 22:45:48 +0000
+Subject: [PATCH 1/2] Support Linux LUKS partition type in the installer
+
+OS templates can now request a LUKS root partition with "type": "luks".
+diskutil has no friendly LUKS content name, so the alias is translated
+to the Linux LUKS type GUID when the partition is created, and the
+post-creation selection check normalizes LUKS roots however diskutil
+reports them (raw GUID or Linux LUKS). Selection still fails closed if
+the new partition cannot be uniquely identified.
+---
+ src/diskutil.py                   | 15 ++++++++++++---
+ tests/test_partition_selection.py | 21 +++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/src/diskutil.py b/src/diskutil.py
+index a22eab5..54ca43c 100644
+--- a/src/diskutil.py
++++ b/src/diskutil.py
+@@ -248,19 +248,28 @@ class DiskUtil:
+ 
+         disk = after.rsplit("s", 1)[0]
+         before = {p.uuid for p in self.get_partitions(disk) if not p.free}
+-        self.action("addPartition", after, fs, label, size, verbose=True)
++        requested_type = "Apple_APFS" if fs.lower() == "apfs" else fs.strip("%")
++        linux_luks_uuid = "CA7D7CCB-63ED-4C53-861C-1742536059CC"
++        add_type = f"%{linux_luks_uuid}%" if requested_type.lower() == "luks" else fs
++        self.action("addPartition", after, add_type, label, size, verbose=True)
+ 
+         self.get_list()
+         parts = self.get_partitions(disk)
+ 
+         # macOS may insert Apple_Boot helpers between Linux partitions.
+         # Identify the newly created partition by UUID and requested type.
+-        requested_type = "Apple_APFS" if fs.lower() == "apfs" else fs.strip("%")
+         # diskutil accepts %Linux% but reports Content as Linux Filesystem.
+         # Normalize this alias without weakening the UUID/type uniqueness check.
++        # LUKS roots carry the Linux LUKS type GUID; diskutil may report it
++        # either as the GUID itself or as Linux LUKS.
++
+         def canonical_type(value):
+             value = value.lower()
+-            return "linux filesystem" if value == "linux" else value
++            if value == "linux":
++                return "linux filesystem"
++            if value in ("luks", "linux luks", linux_luks_uuid.lower()):
++                return linux_luks_uuid.lower()
++            return value
+ 
+         candidates = [p for p in parts if not p.free and p.uuid not in before
+                       and canonical_type(p.type) == canonical_type(requested_type)]
+diff --git a/tests/test_partition_selection.py b/tests/test_partition_selection.py
+index 0f6f978..9d7de0e 100644
+--- a/tests/test_partition_selection.py
++++ b/tests/test_partition_selection.py
+@@ -46,3 +46,24 @@ class PartitionSelectionTests(unittest.TestCase):
+                 with self.assertRaisesRegex(Exception, 'Could not uniquely identify'):
+                     disk.addPartition('disk0s4', '%Linux%', '%noformat%', 1073741824)
+                 disk.get_partition_info.assert_not_called()
++
++    def test_luks_alias_uses_guid_and_matches_reported_guid(self):
++        wanted = partition('disk0s6', 'CA7D7CCB-63ED-4C53-861C-1742536059CC', 'new-luks')
++        disk = self.setup_disk([partition('disk0s5', 'Apple_Boot', 'helper'), wanted])
++        self.assertIs(disk.addPartition('disk0s4', '%luks%', '%noformat%', 1073741824), wanted)
++        disk.action.assert_called_once_with('addPartition', 'disk0s4',
++                                            '%CA7D7CCB-63ED-4C53-861C-1742536059CC%',
++                                            '%noformat%', '1073741824', verbose=True)
++
++    def test_luks_alias_matches_linux_luks_content(self):
++        wanted = partition('disk0s5', 'Linux LUKS', 'new-luks')
++        disk = self.setup_disk([wanted])
++        self.assertIs(disk.addPartition('disk0s4', '%luks%', 'name', 1073741824), wanted)
++
++    def test_luks_missing_or_plain_linux_fails_closed(self):
++        for added in [[], [partition('disk0s5', 'Linux Filesystem', 'plain-root')]]:
++            with self.subTest(added=added):
++                disk = self.setup_disk(added)
++                with self.assertRaisesRegex(Exception, 'Could not uniquely identify'):
++                    disk.addPartition('disk0s4', '%luks%', '%noformat%', 1073741824)
++                disk.get_partition_info.assert_not_called()
+-- 
+2.47.3
+

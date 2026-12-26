@@ -1,0 +1,16 @@
+[submodule "third-party/gravitylinux/linux"]
+	path = third-party/gravitylinux/linux
+	url = git@github.com:GravityLinux/linux.git
+	branch = integration/apple-silicon-7.3-20261118-525
+[submodule "third-party/gravitylinux/macvdmtool"]
+	path = third-party/gravitylinux/macvdmtool
+	url = git@github.com:GravityLinux/macvdmtool.git
+[submodule "third-party/gravitylinux/adt-collection"]
+	path = third-party/gravitylinux/adt-collection
+	url = git@github.com:GravityLinux/adt-collection.git
+[submodule "third-party/gravitylinux/installer"]
+	path = third-party/gravitylinux/installer
+	url = https://github.com/GravityLinux/installer.git
+[submodule "mesa"]
+	path = mesa
+	url = https://github.com/GravityLinux/mesa.git

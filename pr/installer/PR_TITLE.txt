@@ -1,0 +1,1 @@
+Add LUKS2 image preparation and encrypted Gravity installation

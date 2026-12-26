@@ -1,0 +1,48 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+VGID="@VGID@"
+BOOT_BIN="@BOOT_BIN@"
+SYSTEM_VOL="@SYSTEM_VOL@"
+MODE="${MODE:-macho}"
+case "$MODE" in
+  macho|raw) ;;
+  *) echo "FAIL: MODE must be macho or raw"; exit 2;;
+esac
+if [ "$(id -u)" -ne 0 ]; then echo "FAIL: run as root in the 1TR Terminal"; exit 1; fi
+if [ "$(uname -s)" != "Darwin" ]; then echo "FAIL: not macOS/recoveryOS"; exit 1; fi
+echo "will register the boot object for volume group: $VGID"
+echo "  boot object:  $BOOT_BIN"
+echo "  system volume: $SYSTEM_VOL"
+echo "  mode: $MODE (macho = current graviton; raw = legacy m1n1 payload)"
+echo "== environment guard =="
+pair_state=$(bputil -d -v "$VGID" 2>&1 || true)
+printf '%s\n' "$pair_state"
+if printf '%s' "$pair_state" | grep -qi 'not paired'; then
+  echo "FAIL: volume group $VGID is not paired — run only from this Mac's paired 1TR (one true recoveryOS)"; exit 1
+fi
+if ! printf '%s' "$pair_state" | grep -qi 'paired'; then
+  echo "FAIL: could not confirm paired state for $VGID — aborting before any mutation"; exit 1
+fi
+case "$(sw_vers -productName 2>/dev/null)" in
+  *Recovery*) echo "ok: recoveryOS detected";;
+  *) echo "warn: productName '$(sw_vers -productName 2>/dev/null)' — confirm this is the 1TR recovery Terminal, not full macOS";;
+esac
+read -rp "type YES to perform registration: " c
+[ "$c" = "YES" ] || { echo "aborted"; exit 1; }
+read -rp "type the volume group id ($VGID) to confirm: " c
+[ "$c" = "$VGID" ] || { echo "aborted: volume group mismatch"; exit 1; }
+bputil -nc -v "$VGID"
+if [ "$MODE" = "raw" ]; then
+  : "${ENTRY_POINT:?set ENTRY_POINT for raw mode}"
+  : "${LVA:?set LVA (lowest virtual address) for raw mode}"
+  kmutil configure-boot -c "$BOOT_BIN" --raw --entry-point "$ENTRY_POINT" --lowest-virtual-address "$LVA" -v "$SYSTEM_VOL"
+else
+  kmutil configure-boot -c "$BOOT_BIN" -v "$SYSTEM_VOL"
+fi
+if [ "${CLEANUP:-no}" = "YES" ]; then
+  rm -f "$0"
+  echo "removed the delivered script copy; also delete any staged boot.bin copy from the delivery volume"
+fi
+echo "registration done"
+echo "next: reboot, hold power button for startup options, choose the Gravity stub, enter LUKS passphrase"
